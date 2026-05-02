@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: vera-magicpin-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn bot:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: HF_API_KEY
+        sync: false
+    healthCheckPath: /v1/healthz
