@@ -18,6 +18,7 @@ Transition rules:
 
 from __future__ import annotations
 
+import os
 import re
 import json
 import logging
@@ -25,6 +26,71 @@ from typing import Optional
 from difflib import SequenceMatcher
 
 logger = logging.getLogger("vera_conversation")
+
+# ─── Standalone LLM (used when respond() is called outside bot.py) ───────────
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+_GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
+_groq_client = None
+
+def _get_groq():
+    global _groq_client
+    if _groq_client is None and _GROQ_KEY:
+        try:
+            from groq import Groq
+            _groq_client = Groq(api_key=_GROQ_KEY)
+        except Exception:
+            pass
+    return _groq_client
+
+_REPLY_SYSTEM = """You are Vera, magicpin's merchant WhatsApp AI assistant.
+Produce the next reply in an ongoing conversation with a merchant.
+Rules:
+- Under 80 words
+- Match the language already used in the conversation (Hinglish if Hindi+English, else English)
+- If merchant said YES/let's do it: deliver the actual artifact NOW, not a promise
+- If merchant asked a question: answer it directly, then one follow-up
+- If auto-reply detected: acknowledge briefly, ask owner to reply personally
+- End with exactly one clear CTA or question
+- No URLs, no generic marketing, no preamble
+Output plain text only — no JSON, no markdown."""
+
+
+def _compose_reply_standalone(compose_context: str, turn_history: list) -> str:
+    """Fallback LLM composition for standalone conversation_handlers usage."""
+    client = _get_groq()
+    if not client:
+        return "Samajh gaya. Main aapke liye isko taiyaar karti hoon — ek minute."
+
+    history_text = ""
+    for t in turn_history[-6:]:
+        speaker = "Vera" if t.get("from") == "vera" else "Merchant"
+        history_text += f"{speaker}: {t.get('body', '')}\n"
+
+    user_prompt = (
+        f"CONVERSATION SO FAR:\n{history_text}\n"
+        f"SITUATION: {compose_context}\n\n"
+        f"Write Vera's next reply:"
+    )
+    try:
+        resp = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[
+                {"role": "system", "content": _REPLY_SYSTEM},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0,
+            max_tokens=256,
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as e:
+        logger.error(f"standalone LLM error: {e}")
+        return "Bilkul, main abhi karr deti hoon. Ek minute please."
 
 
 # ─── State Definitions ────────────────────────────────────────────────────────
@@ -324,12 +390,43 @@ def respond(state_dict: dict, merchant_message: str) -> dict:
             "updated_state": state.to_dict(),
         }
 
-    # action == "send"
+    # action == "send" — compose actual body
     state.state = routing["new_state"]
+
+    # Try to delegate to bot.py's full pipeline first (avoids duplication)
+    body = None
+    try:
+        import bot as _bot
+        merchant_id = state.merchant_id
+        merchant = _bot.get_merchant(merchant_id)
+        category_slug = None
+        trigger = None
+        if state.trigger_id:
+            trigger = _bot.get_payload("trigger", state.trigger_id)
+        if merchant:
+            category_slug = merchant.get("category_slug") or merchant.get("identity", {}).get("category")
+        category = _bot.get_category(category_slug) if category_slug else None
+        customer_id = state.customer_id
+        customer = _bot.get_customer(customer_id) if customer_id else None
+
+        if merchant and category and trigger:
+            result = _bot.compose_reply(merchant_message, state.to_dict(), merchant, category, trigger, customer)
+            body = result.get("body")
+    except Exception as e:
+        logger.debug(f"bot.py delegation failed ({e}), using standalone LLM")
+
+    if not body:
+        body = _compose_reply_standalone(routing["context"], state.turns)
+
+    state.turns.append({"from": "vera", "body": body, "ts": "now"})
+
     return {
         "action": "send",
+        "body": body,
+        "cta": "open_ended",
         "routing_intent": routing["intent"],
-        "compose_context": routing["context"],  # passed to LLM as situation
+        "compose_context": routing["context"],
+        "rationale": f"Intent: {routing['intent']}. {routing['context'][:120]}",
         "updated_state": state.to_dict(),
     }
 

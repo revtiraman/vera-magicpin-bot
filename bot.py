@@ -231,8 +231,8 @@ GOLD-STANDARD EXAMPLES (study these — they score 48-50/50)
 ═══════════════════════════════════════════════════════════
 
 EXAMPLE 1 — research_digest trigger, dentist, Hindi-English:
-"Dr. Meera, JIDA ka Oct issue aa gaya — 3-month fluoride varnish recall se caries recurrence 38% kam hoti hai (2,100-patient trial, p.14). Aapke ~40 high-risk adult patients ke liye yeh directly applicable hai. Main abstract aur ek ready-to-share patient-education draft taiyaar kar sakti hoon — chahiye?"
-WHY IT SCORES 10/10: Cites source+page+trial_n (Specificity), clinical vocab no hype (Category Fit), ~40 patients from their actual cohort (Merchant Fit), JIDA issue = explicit why-now (Trigger), effort externalized + open question (Engagement).
+"Dr. Meera, JIDA ka Oct issue aa gaya — 3-month fluoride varnish recall se caries recurrence 38% kam hoti hai (2,100-patient trial, p.14). Aapke ~40 high-risk adult patients ke liye yeh directly applicable hai. Main abstract aur ek ready-to-share patient-education draft taiyaar kar sakti hoon — Reply YES, main abhi bhejti hoon."
+WHY IT SCORES 10/10: Cites source+page+trial_n (Specificity), clinical vocab no hype (Category Fit), ~40 patients from their actual cohort (Merchant Fit), JIDA issue = explicit why-now (Trigger), effort externalized + binary "Reply YES" CTA with immediate delivery promise (Engagement).
 
 EXAMPLE 2 — perf_dip trigger, salon, English:
 "Anjali, your last-7-day views dropped 22% vs the prior week — you're now at 1,890 vs a local peer median of 2,450. Main reason: your GBP hasn't had a new post in 18 days (Google de-ranks stale profiles). I can publish a 'Summer Hair Care' post in 10 minutes — just say go."
@@ -479,6 +479,7 @@ def build_compose_prompt(
     precomputed_facts: Optional[dict] = None,
     cause_diagnosis: str = "",
     personality_instruction: str = "",
+    fast_mode: bool = False,
 ) -> str:
     kind = trigger.get("kind", "")
     trigger_instruction = TRIGGER_INSTRUCTIONS.get(kind, "")
@@ -558,9 +559,13 @@ def build_compose_prompt(
 
     # ── Digital Twin: inject pre-computed facts ──
     if precomputed_facts:
-        # Filter out meta-keys, keep only actionable facts
+        # fast_mode: only inject the highest-signal facts to keep prompt short
+        FAST_KEYS = {"ctr_vs_peer", "lapsed_count", "subscription_urgent",
+                     "opportunity_score_label", "counterfactual", "revenue_estimate",
+                     "customer_last_visit", "stale_posts_days"}
         display_facts = {k: v for k, v in precomputed_facts.items()
-                         if k not in ("opportunity_score", "reply_probability")}
+                         if k not in ("opportunity_score", "reply_probability")
+                         and (not fast_mode or k in FAST_KEYS)}
         if display_facts:
             parts.append(
                 f"\n## PRE-COMPUTED FACTS — USE THESE EXACT NUMBERS (do not invent others)\n"
@@ -600,12 +605,12 @@ SENTENCE 4 — EFFORT EXTERNALIZATION + CTA: Offer a specific, ready artifact. E
 WORD LIMIT: 80-120 words. Tight is better than long.
 
 CTA RULES FOR 10/10 ENGAGEMENT:
-- NEVER end with a vague open question like "chahiye?" or "interested?"
-- ALWAYS end with a binary, zero-effort trigger:
-  - Hinglish: "Reply YES — main abhi bhejti hoon." / "Ek word mein batao — karna hai?"
+- ALWAYS end with a binary, zero-effort trigger. Best forms:
+  - Hinglish: "Reply YES — main abhi bhejti hoon." / "Reply YES — 5 min mein ready."
   - English: "Reply YES and it's done." / "Say GO and I'll send it now."
-- The merchant should be able to reply with one word and get full value immediately.
-- Loss-aversion: if lapsed count > 0, include "Every week this waits, [N] more patients drift."
+- The merchant should be able to reply with ONE word and get full value immediately.
+- NEVER end with a standalone "chahiye?", "interested?", or "let me know" — these are vague and score 0 on engagement.
+- Loss-aversion: if lapsed count > 0, end with "Every week this waits, [N] more [customers/patients] drift — Reply YES to stop it."
 
 DECISION QUALITY RULES FOR 10/10:
 - The rationale MUST reference the counterfactual: "Chose [action] over [alternative] because ₹X vs ₹Y."
@@ -718,18 +723,38 @@ def _strip_fences(raw: str) -> str:
     return raw.strip()
 
 
-def _call_groq(user_prompt: str, max_tokens: int) -> str:
-    """Call Groq (Llama 3.3 70B) — primary LLM."""
-    resp = groq_client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user",   "content": user_prompt},
-        ],
-        temperature=0,
-        max_tokens=max_tokens,
-    )
-    return _strip_fences(resp.choices[0].message.content)
+FAST_SYSTEM_PROMPT = """You are Vera, magicpin's merchant WhatsApp AI. Compose one message. Rules:
+- Start with owner first name
+- Sentence 1: why this message NOW (name the trigger + 1 specific number)
+- Sentence 2-3: link to THIS merchant's actual data (their CTR/views/lapsed count)
+- Last sentence: binary CTA — "Reply YES — [artifact] ready in X min."
+- 80-120 words total. No URLs. No generic phrases.
+Return JSON only: {"body":"...","cta":"yes_stop","send_as":"vera","suppression_key":"...","rationale":"Chose X over Y because Z."}"""
+
+
+def _call_groq(user_prompt: str, max_tokens: int, fast: bool = False) -> str:
+    """Call Groq (Llama 3.3 70B) — primary LLM. Retries on 429 with backoff."""
+    import groq as _groq
+    sys_prompt = FAST_SYSTEM_PROMPT if fast else SYSTEM_PROMPT
+    for attempt in range(3):
+        try:
+            resp = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user",   "content": user_prompt},
+                ],
+                temperature=0,
+                max_tokens=max_tokens,
+            )
+            return _strip_fences(resp.choices[0].message.content)
+        except _groq.RateLimitError:
+            wait = 2 ** attempt  # 1s, 2s, 4s
+            logger.warning(f"Groq 429 rate limit — retrying in {wait}s (attempt {attempt+1}/3)")
+            time.sleep(wait)
+        except Exception:
+            raise
+    raise RuntimeError("Groq rate limit exceeded after 3 retries")
 
 
 def _call_hf(user_prompt: str, max_tokens: int) -> str:
@@ -746,11 +771,11 @@ def _call_hf(user_prompt: str, max_tokens: int) -> str:
     return _strip_fences(resp.choices[0].message.content)
 
 
-def _call_llm(user_prompt: str, max_tokens: int = 1024) -> str:
+def _call_llm(user_prompt: str, max_tokens: int = 1024, fast: bool = False) -> str:
     """Primary: Groq (Llama 3.3 70B). Fallback: HuggingFace."""
     if groq_client:
         try:
-            return _call_groq(user_prompt, max_tokens)
+            return _call_groq(user_prompt, max_tokens, fast=fast)
         except Exception as e:
             logger.warning(f"Groq failed ({e}), falling back to HuggingFace")
 
@@ -1798,7 +1823,7 @@ def score_opportunity(trigger: dict, merchant: dict, category: dict) -> float:
 
 # ─── Two-Pass Critique + Improve ──────────────────────────────────────────────
 
-_CRITIC_PROMPT = """You are a STRICT quality judge for merchant WhatsApp messages. Score this message on 5 dimensions (0-10 each) and rewrite it if any score is below 8.
+_CRITIC_PROMPT = """You are the FINAL quality gate for merchant WhatsApp messages. Score on 5 dimensions and rewrite if ANY score is below 9.
 
 Message to evaluate:
 {body}
@@ -1809,14 +1834,26 @@ Merchant context:
 - Trigger kind: {trigger_kind}
 - Key facts available: {facts_summary}
 
-Score each dimension, then decide: if ALL scores >= 8, return the original. If ANY score < 8, rewrite.
+SCORING RULES — 10/10 requires ALL of these:
+
+SPECIFICITY (10): 2+ concrete numbers/dates/sources from context. INSTANT FAIL (score ≤4): "boost sales", "grow your business", "increase performance" with no number attached. INSTANT FAIL: any number not present in key facts above.
+
+CATEGORY FIT (10): Voice matches category exactly. Dentists=clinical/peer, no "cure"/"guaranteed". Salons=warm/practical, no clinical terms. Restaurants=operator-to-operator, no retail-promo clichés. Gyms=coach tone, no pushy sales. Pharmacies=precise/trustworthy, no "miracle"/"instant".
+
+MERCHANT FIT (10): First word is owner first name. Language matches identity.languages. At least one of their actual CTR/views/calls/offer/lapsed count quoted. Must feel impossible to send to any other merchant.
+
+TRIGGER RELEVANCE (10): FIRST sentence names the specific event/metric/finding that triggered this message. Without the trigger, the message should make no sense.
+
+ENGAGEMENT (10): Exactly ONE CTA. At least one lever: curiosity, loss-aversion number, social proof count, effort externalization, time pressure. Ends with a binary YES/STOP or a specific one-word-answer question. INSTANT FAIL: multiple CTAs. INSTANT FAIL: last sentence is vague ("interested?", "chahiye?" standalone with no described action, "let me know").
+
+Score each dimension. If ALL scores >= 9, return original. If ANY score < 9, rewrite to fix the weak dimension(s) only — keep all specific numbers intact.
 
 Return JSON only:
 {{
   "scores": {{"specificity": 0-10, "category_fit": 0-10, "merchant_fit": 0-10, "trigger_relevance": 0-10, "engagement": 0-10}},
   "needs_rewrite": true/false,
   "improved_body": "string — improved message if needs_rewrite=true, else copy original body exactly",
-  "improvement_note": "string — what was weak and what was fixed"
+  "improvement_note": "string — which dimension scored < 9 and exactly what was fixed"
 }}"""
 
 
@@ -1864,6 +1901,7 @@ def compose_message(
     trigger: dict,
     customer: Optional[dict] = None,
     prior_history: Optional[list] = None,
+    fast_mode: bool = False,
 ) -> dict:
     """
     Elite 10-layer composition — every message is a reasoned decision, not a template:
@@ -1921,21 +1959,28 @@ def compose_message(
     # Layer 9: LLM Draft
     prompt = build_compose_prompt(
         category, merchant, trigger, customer, prior_history,
-        facts, cause_diagnosis, personality_instr
+        facts, cause_diagnosis, personality_instr,
+        fast_mode=fast_mode,
     )
 
+    # fast_mode: lean system prompt + 250 tokens sufficient for 80-word message + JSON
+    max_tok = 250 if fast_mode else 1024
     try:
-        raw = _call_llm(prompt, max_tokens=1024)
+        raw = _call_llm(prompt, max_tokens=max_tok, fast=fast_mode)
         result = json.loads(raw)
         for field in ("body", "cta", "send_as", "suppression_key", "rationale"):
             if field not in result:
                 raise ValueError(f"Missing field: {field}")
         result["body"] = _validate_body(result["body"], category)
 
-        # Layer 10a: Critique pass (self-score all 5 dimensions, rewrite if < 8)
-        result = _critique_and_improve(result, merchant, category, trigger, facts)
+        # Layer 10a: Critique pass — skipped in fast_mode (tick path) to stay under 30s
+        if not fast_mode:
+            result = _critique_and_improve(result, merchant, category, trigger, facts)
 
-        # Layer 10b: Swarm simulation — 1 LLM call to predict acceptance across 3 personas
+        # Layer 10b: Swarm simulation — skipped in fast_mode
+        if fast_mode:
+            return result
+
         owner = merchant.get("identity", {}).get("owner_first_name", "")
         sim = _swarm_simulate(result["body"], owner, category, personality)
         avg_score = sim.get("avg_score", 8)
@@ -2165,9 +2210,9 @@ async def tick(body: TickBody):
             score = trg.get("urgency", 1)
         scored_triggers.append((score, trg_id))
 
-    # Sort highest opportunity first
+    # Sort highest opportunity first; cap at 5 to guarantee < 30s timeout
     scored_triggers.sort(key=lambda x: x[0], reverse=True)
-    ranked_trigger_ids = [tid for _, tid in scored_triggers]
+    ranked_trigger_ids = [tid for _, tid in scored_triggers[:5]]
 
     for trg_id in ranked_trigger_ids:
         # Guard: max 20 actions per tick
@@ -2218,8 +2263,8 @@ async def tick(body: TickBody):
         if customer_id:
             customer = get_customer(customer_id)
 
-        # Compose
-        result = compose_message(category, merchant, trg, customer)
+        # Compose — fast_mode skips critique+swarm to stay under 30s for 20 triggers
+        result = compose_message(category, merchant, trg, customer, fast_mode=True)
         if not result.get("body"):
             continue
 
