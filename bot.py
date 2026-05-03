@@ -2145,8 +2145,8 @@ async def healthz():
 @app.get("/v1/metadata")
 async def metadata():
     return {
-        "team_name": "Revti Raman",
-        "team_members": ["Revti Raman"],
+        "team_name": "Revtiraman Tripathi",
+        "team_members": ["Revtiraman Tripathi"],
         "model": f"{GROQ_MODEL} (Groq) + {HF_MODEL} (HuggingFace fallback)",
         "approach": (
             "Elite 3-layer architecture: (1) Merchant Digital Twin pre-computes CTR gaps, lapsed counts, "

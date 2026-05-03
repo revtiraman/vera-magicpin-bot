@@ -1,6 +1,6 @@
 # Vera AI Bot — magicpin Challenge Submission
 
-**Team**: Revti Raman  
+**Team**: Revtiraman Tripathi  
 **Model**: claude-sonnet-4-6 (Anthropic)  
 **Version**: 2.1.0
 
